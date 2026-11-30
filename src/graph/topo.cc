@@ -2332,17 +2332,16 @@ static ncclResult_t ncclTopoSortDevsByRailPlane(struct ncclTopoSystem* system, i
   return ncclSuccess;
 }
 
-ncclResult_t ncclTopoGetLocalNetType(struct ncclTopoSystem* system, int type, int rank, int channelId, int64_t* id,
-                                     int* dev) {
+ncclResult_t ncclTopoGetMappedNet(struct ncclTopoSystem* system, int rank, int gpuDev, int64_t* id, int* dev) {
   int gpu;
   NCCLCHECK(ncclTopoRankToIndex(system, rank, &gpu, /*showWarn=*/true));
 
   // Opt-in site mapping for isolated, directly cabled IB rails.
-  // Entries are rail IDs indexed by the GPU device ID in NCCL topology.
+  // gpuDev is the receiving endpoint's NVML device, even if that GPU is not
+  // a member of this node's communicator. rank is the local GPU using the NIC.
   // Rail IDs come from NCCL_IB_HCA=device:port:rail:plane.
   const char* railMap = ncclGetEnv("NCCL_MOE_GPU_RAIL_MAP");
-  if (type == NET && railMap != NULL) {
-    const int gpuDev = system->nodes[GPU].nodes[gpu].gpu.dev;
+  if (railMap != NULL) {
     const char* cursor = railMap;
     int entry = 0, selectedRail = -1;
     while (*cursor) {
@@ -2387,6 +2386,16 @@ ncclResult_t ncclTopoGetLocalNetType(struct ncclTopoSystem* system, int type, in
     if (id) *id = system->nodes[NET].nodes[selected].id;
     if (dev) *dev = system->nodes[NET].nodes[selected].net.dev;
     return ncclSuccess;
+  }
+  return ncclInvalidArgument;
+}
+
+ncclResult_t ncclTopoGetLocalNetType(struct ncclTopoSystem* system, int type, int rank, int channelId, int64_t* id,
+                                     int* dev) {
+  int gpu;
+  NCCLCHECK(ncclTopoRankToIndex(system, rank, &gpu, /*showWarn=*/true));
+  if (type == NET && ncclGetEnv("NCCL_MOE_GPU_RAIL_MAP") != NULL) {
+    return ncclTopoGetMappedNet(system, rank, system->nodes[GPU].nodes[gpu].gpu.dev, id, dev);
   }
 
   int localNets[NCCL_TOPO_MAX_NODES];
