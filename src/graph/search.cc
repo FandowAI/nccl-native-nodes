@@ -1577,6 +1577,26 @@ ncclResult_t ncclTopoGetNetDev(struct ncclComm* comm, int rank, struct ncclTopoG
                                int peerRank, int64_t* id, int* dev, int* proxyRank) {
   int64_t netId = -1;
   int netDev = -1;
+  if (ncclGetEnv("NCCL_MOE_GPU_RAIL_MAP") != NULL) {
+    // Isolated rails must match at both ends, including graph-based collectives.
+    // sendSetup passes the receiver as peerRank; recvSetup passes its own rank.
+    // Do not translate the receiver into a local communicator rank: that GPU
+    // need not participate in the local half of a subgroup.
+    if (peerRank < 0 || peerRank >= comm->nRanks || ncclParamCrossNic() != 0 || ncclPxnDisable(comm) != 1) {
+      WARN("NCCL_MOE_GPU_RAIL_MAP pairing requires a valid receiver, CROSS_NIC=0 and PXN_DISABLE=1");
+      return ncclInvalidUsage;
+    }
+    const int receiverDev = comm->peerInfo[peerRank].nvmlDev;
+    NCCLCHECK(ncclTopoGetMappedNet(comm->topo, rank, receiverDev, &netId, &netDev));
+    if (id) *id = netId;
+    if (dev) *dev = netDev;
+    *proxyRank = rank;
+    INFO(NCCL_INIT | NCCL_NET,
+         "MOE_RAIL_PAIR comm %p commId 0x%llx rank %d receiverRank %d receiverNvmlDev %d graph %d channel %d netDev %d",
+         comm, (unsigned long long)comm->commHash, rank, peerRank, receiverDev, graph ? graph->id : -1, channelId,
+         netDev);
+    return ncclSuccess;
+  }
   if (graph) {
     // Honor the net device in the graph
     int channel = channelId % graph->nChannels;

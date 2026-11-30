@@ -2332,10 +2332,71 @@ static ncclResult_t ncclTopoSortDevsByRailPlane(struct ncclTopoSystem* system, i
   return ncclSuccess;
 }
 
+ncclResult_t ncclTopoGetMappedNet(struct ncclTopoSystem* system, int rank, int gpuDev, int64_t* id, int* dev) {
+  int gpu;
+  NCCLCHECK(ncclTopoRankToIndex(system, rank, &gpu, /*showWarn=*/true));
+
+  // Opt-in site mapping for isolated, directly cabled IB rails.
+  // gpuDev is the receiving endpoint's NVML device, even if that GPU is not
+  // a member of this node's communicator. rank is the local GPU using the NIC.
+  // Rail IDs come from NCCL_IB_HCA=device:port:rail:plane.
+  const char* railMap = ncclGetEnv("NCCL_MOE_GPU_RAIL_MAP");
+  if (railMap != NULL) {
+    const char* cursor = railMap;
+    int entry = 0, selectedRail = -1;
+    while (*cursor) {
+      if (*cursor < '0' || *cursor > '9') {
+        WARN("Invalid NCCL_MOE_GPU_RAIL_MAP: expected nonnegative rail IDs");
+        return ncclInvalidArgument;
+      }
+      char* end = NULL;
+      long rail = strtol(cursor, &end, 10);
+      if (rail < 0 || rail > 32767 || (*end != ',' && *end != '\0')) {
+        WARN("Invalid NCCL_MOE_GPU_RAIL_MAP rail or delimiter");
+        return ncclInvalidArgument;
+      }
+      if (entry++ == gpuDev) selectedRail = (int)rail;
+      if (*end == '\0') break;
+      cursor = end + 1;
+      if (*cursor == '\0') {
+        WARN("Invalid NCCL_MOE_GPU_RAIL_MAP: trailing comma");
+        return ncclInvalidArgument;
+      }
+    }
+    if (selectedRail == -1) {
+      WARN("NCCL_MOE_GPU_RAIL_MAP has no entry for GPU device %d", gpuDev);
+      return ncclInvalidArgument;
+    }
+    int selected = -1;
+    for (int n = 0; n < system->nodes[NET].count; n++) {
+      struct ncclTopoNode* netNode = system->nodes[NET].nodes + n;
+      if (netNode->net.railId != selectedRail) continue;
+      if (NCCL_TOPO_ID_SYSTEM_ID(netNode->id) != system->systemId) continue;
+      if (selected != -1) {
+        WARN("NCCL_MOE_GPU_RAIL_MAP rail %d is ambiguous; disable NIC fusion and assign unique rails",
+             selectedRail);
+        return ncclInvalidArgument;
+      }
+      selected = n;
+    }
+    if (selected == -1 || system->nodes[GPU].nodes[gpu].paths[NET][selected].type >= PATH_DIS) {
+      WARN("NCCL_MOE_GPU_RAIL_MAP rail %d is absent or unreachable", selectedRail);
+      return ncclInvalidArgument;
+    }
+    if (id) *id = system->nodes[NET].nodes[selected].id;
+    if (dev) *dev = system->nodes[NET].nodes[selected].net.dev;
+    return ncclSuccess;
+  }
+  return ncclInvalidArgument;
+}
+
 ncclResult_t ncclTopoGetLocalNetType(struct ncclTopoSystem* system, int type, int rank, int channelId, int64_t* id,
                                      int* dev) {
   int gpu;
   NCCLCHECK(ncclTopoRankToIndex(system, rank, &gpu, /*showWarn=*/true));
+  if (type == NET && ncclGetEnv("NCCL_MOE_GPU_RAIL_MAP") != NULL) {
+    return ncclTopoGetMappedNet(system, rank, system->nodes[GPU].nodes[gpu].gpu.dev, id, dev);
+  }
 
   int localNets[NCCL_TOPO_MAX_NODES];
   int localNetCount;
